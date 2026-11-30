@@ -53,9 +53,8 @@ from typing import Any, List, NewType, Optional, Union
 try:
     from dotenv import load_dotenv
     load_dotenv()
-except:
+except Exception:
     pass
-
 
 __all__ = ["Bot", "VoiceCall", "Cog", "command", "listener", "button", "YapperError", "row", "btn", "link_button",
            "Embed", "Button", "Row", "TextDisplay", "Thumbnail", "Section", "MediaGallery", "Separator", "FileComponent",
@@ -64,7 +63,7 @@ __all__ = ["Bot", "VoiceCall", "Cog", "command", "listener", "button", "YapperEr
            "UserId", "ServerId", "ChannelId", "ThreadId", "CategoryId", "RoleId", "MessageId", "EmojiId", "WebhookId",
            "is_user", "is_member", "is_server", "is_channel", "is_thread", "is_category", "is_role", "is_message"]
 # Stamped from public/sdk/version.json by scripts/sdk-build.mjs.
-__version__ = "1.8.0"
+__version__ = "1.9.0"
 VERSION = __version__
 
 # Typed ids: every id is a UUID string, so these only help your editor and type checker (mypy, pyright) tell a user id
@@ -107,6 +106,7 @@ EVENTS = ("message", "command", "dm_message", "member_join", "member_leave", "re
           "channel_create", "channel_update", "channel_delete", "thread_create", "thread_update", "thread_delete",
           "category_create", "category_update", "category_delete",
           "message_update", "message_delete", "message_delete_bulk", "server_add", "server_remove",
+          "member_update", "role_create", "role_update", "role_delete", "ban_add", "ban_remove",
           "test", "ready", "error")
 
 
@@ -1192,7 +1192,7 @@ class Bot:
 
     # ---- registering ----
 
-    def command(self, name, description="", options=None):
+    def command(self, name, description="", options=None, permission=None, cooldown=None):
         """Decorator: @bot.command("ping", "Is the bot alive?"). People type /ping or !ping.
         options (in testing, flag bot_command_options): what it takes, in the order people type it:
             @bot.command("ban", "Ban someone", options=[{"name": "user", "type": "user", "required": True},
@@ -1201,13 +1201,16 @@ class Bot:
                 msg.reply(f"bye <@{msg.options['user']}>")
         Types: string (default), integer, number, boolean, user, channel, role; choices: ["a", "b"] or
         [{"name": ..., "value": ...}]. The app shows people how to fill it in and msg.options has the values by name.
-        A wrong or missing value is answered for you with how to use the command, and your function isn't called."""
+        A wrong or missing value is answered for you with how to use the command, and your function isn't called.
+        permission: only people with it (like "ban_members") see the command in the
+        / menu, and the app refuses it for everyone else.
+        cooldown: seconds before the same person can use it again; sooner is answered for you ("try again in 4s")."""
         def deco(fn):
-            self.add_command(name, description, fn, options=options)
+            self.add_command(name, description, fn, options=options, permission=permission, cooldown=cooldown)
             return fn
         return deco
 
-    def add_command(self, name, description, fn, owner=None, check=None, options=None):
+    def add_command(self, name, description, fn, owner=None, check=None, options=None, permission=None, cooldown=None):
         owner = owner or (self._loading[-1] if self._loading else None)
         n = str(name).lower().lstrip("/!")
         if not re.fullmatch(r"[a-z0-9_-]{1,32}", n):
@@ -1229,7 +1232,13 @@ class Bot:
             opts.append(o)
         if len(opts) > 10:
             raise ValueError(f"Command /{n}: up to 10 options")
-        self.commands[n] = {"description": str(description or "")[:100], "fn": fn, "owner": owner, "check": check, "options": opts}
+        if permission is not None and not (isinstance(permission, str) and re.fullmatch(r"[a-z_]{3,40}", permission)):
+            raise ValueError(f"Command /{n}: permission is a permission key like 'ban_members'")
+        cooldown = float(cooldown or 0)
+        if not 0 <= cooldown <= 86400:
+            raise ValueError(f"Command /{n}: cooldown is seconds, 0 to 86400")
+        self.commands[n] = {"description": str(description or "")[:100], "fn": fn, "owner": owner, "check": check, "options": opts,
+                            "permission": permission, "cooldown": cooldown}
         if owner:
             owner.commands.add(n)
         self._dirty = True
@@ -1239,7 +1248,8 @@ class Bot:
         """Listen for an event: bot.on("member_join", fn), or as a decorator @bot.on("member_join").
         Events: message, command, dm_message, member_join, member_leave, reaction_add, reaction_remove, voice_join,
         voice_leave, invite_create, invite_delete, interaction, message_update, message_delete,
-        message_delete_bulk, server_add, server_remove, test, ready, error.
+        message_delete_bulk, server_add, server_remove, member_update, role_create, role_update, role_delete,
+        ban_add, ban_remove, test, ready, error.
         member_join also has invite_code and inviter_id when known (bots with Manage Server).
         dm_message is someone DMing the bot: a Message whose reply / say answer in the DM, with msg.dm = True."""
         def deco(f):
@@ -1689,6 +1699,12 @@ class Bot:
             body["components"] = _listed(components)
         return Data(self.api("PATCH", f"/channels/{channel_id}/messages/{message_id}", body).get("message") or {})
 
+    # API reference: https://www.yapin.gg/developers/api/channels#post-channels-id-typing
+    def typing(self, channel_id):
+        """Show "<bot> is typing…" in a channel for about 6 seconds. Call it before slow work, again every 5 seconds
+        while it lasts. More than once every 3 seconds per channel is skipped."""
+        return self.api("POST", f"/channels/{channel_id}/typing")
+
     # API reference: https://www.yapin.gg/developers/api/messages#delete-channels-id-messages-mid
     def delete(self, channel_id, message_id):
         """Delete a message: the bot's own, or anyone's if its roles have Manage messages."""
@@ -1854,6 +1870,13 @@ class Bot:
             return Data(self.api("GET", f"/channels/{channel_id}")["channel"])
         except YapperError:
             return None
+
+    # API reference: https://www.yapin.gg/developers/api/servers#get-servers-id-members
+    def search_members(self, server_id, query, limit=25):
+        """Find people by name: username, display name or nickname starting with query (any case), exact matches
+        first. Up to limit (25, at most 100). 30 searches a minute per bot."""
+        q = urllib.parse.quote(str(query), safe="")
+        return [Data(m) for m in self.api("GET", f"/servers/{server_id}/members?query={q}&limit={int(limit)}")["members"]]
 
     # API reference: https://www.yapin.gg/developers/api/servers#get-servers-id-members
     def members(self, server_id, after=None):
@@ -2090,6 +2113,31 @@ class Bot:
         Needs Manage Server. Yapin’ invites don't run out: max_uses is 0 (no limit) and expires_at None.
         member_join events then also say invite_code and inviter_id when known (invite trackers)."""
         return [Data(i) for i in self.api("GET", f"/servers/{server_id}/invites")["invites"]]
+
+    # API reference: https://www.yapin.gg/developers/api/moderation#post-servers-id-invites
+    def create_invite(self, server_id):
+        """Make an invite link (needs Create Invite): Data(code, url, ...). It never runs out. 10 invite changes a
+        minute."""
+        return Data(self.api("POST", f"/servers/{server_id}/invites")["invite"])
+
+    # API reference: https://www.yapin.gg/developers/api/moderation#delete-servers-id-invites-code
+    def delete_invite(self, server_id, code):
+        """Delete an invite by its code (the bot's own, or any with Manage Server)."""
+        return self.api("DELETE", f"/servers/{server_id}/invites/{urllib.parse.quote(str(code), safe='')}")
+
+    # API reference: https://www.yapin.gg/developers/api/moderation#get-servers-id-audit-log
+    def audit_log(self, server_id, limit=50, before=None, action=None, user_id=None):
+        """The audit log, newest first: [Data(id, actor_id, action, target_kind, target_id, target_name, extra,
+        created_at)]. Needs View Audit Log or Manage Server. Next page: before=last_entry.id. Filter with action
+        ("role", "member_ban" ...) and user_id (who did it)."""
+        q = {"limit": str(int(limit))}
+        if before:
+            q["before"] = str(before)
+        if action:
+            q["action"] = action
+        if user_id:
+            q["user_id"] = user_id
+        return [Data(e) for e in self.api("GET", f"/servers/{server_id}/audit-log?{urllib.parse.urlencode(q)}")["entries"]]
 
     # API reference: https://www.yapin.gg/developers/api/moderation#post-servers-id-timeouts
     def timeout(self, server_id, user_id, minutes, reason=""):
@@ -2416,6 +2464,29 @@ class Bot:
             self._fail(e, c.get("owner"), "/" + name)
         return False
 
+    def _cooling_down(self, name, c, msg):
+        """cooldown: True (after telling the person how long) when they used this command too recently."""
+        if not c.get("cooldown"):
+            return False
+        who = getattr(msg, "author_id", None) or getattr(msg, "user_id", None)
+        if not who:
+            return False
+        cd = self.__dict__.setdefault("_cooldowns", {})
+        k, now = f"{name}:{who}", time.monotonic()
+        until = cd.get(k, 0)
+        if until > now:
+            text = f"Slow down: you can use /{name} again in {int(until - now + 0.999)}s"
+            try:
+                (msg.ephemeral if callable(getattr(msg, "ephemeral", None)) else msg.reply)(text)
+            except Exception as e:
+                self._fail(e, c.get("owner"), "/" + name)
+            return True
+        cd[k] = now + c["cooldown"]
+        if len(cd) > 10000:
+            for x in [x for x, t in cd.items() if t <= now]:
+                del cd[x]
+        return False
+
     def _owner_of(self, fn):
         for o in self._owners.values():
             if any(f is fn for _, f in o.listeners) or any(b["fn"] is fn for b in o.buttons):
@@ -2434,7 +2505,8 @@ class Bot:
             # "/fish @OtherBot": a command picked for another bot (command_for) isn't ours to answer, even if we have /fish.
             cf = data.get("command_for")
             for_other = isinstance(cf, list) and (self.me or {}).get("id") not in cf
-            if not name and not for_other:
+            # command_denied: the author lacks the permission the command asks for (PUT /commands permission).
+            if not name and not for_other and not data.get("command_denied"):
                 # A prefix can be longer than one character ("yap!"); the longest one that fits goes first,
                 # so "!!" wins over "!".
                 content = data.get("content") or ""
@@ -2458,6 +2530,8 @@ class Bot:
                         self._fail(e, c["owner"], "check")
                 if ok:
                     ok = self._fill_options(name, c, msg)
+                if ok:
+                    ok = not self._cooling_down(name, c, msg)
                 if ok:
                     try:
                         c["fn"](msg)
@@ -2484,6 +2558,8 @@ class Bot:
                     self._fail(e, c["owner"], "check")
             if ok:
                 ok = self._fill_options(msg.command, c, msg)
+            if ok:
+                ok = not self._cooling_down(msg.command, c, msg)
             failed = False
             if ok:
                 try:
@@ -2528,6 +2604,8 @@ class Bot:
             if c.get("options"):
                 cmd["options"] = [_clean({"name": o["name"], "description": o.get("description"), "type": o.get("type"),
                                           "required": bool(o.get("required")), "choices": o.get("choices")}) for o in c["options"]]
+            if c.get("permission"):
+                cmd["permission"] = c["permission"]
             cmds.append(cmd)
         # interactions: commands picked from the / menu come as command events (nothing posted in chat) and msg.reply
         # answers them, with "<user> used /cmd" above the answer. Typed "!cmd" still comes as a message.

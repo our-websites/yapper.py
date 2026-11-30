@@ -473,11 +473,7 @@ class Embed:
     def timestamp(self, t=None):
         """A datetime, a unix time in seconds or an ISO string; now when left out."""
         import datetime
-        if t is None:
-            t = datetime.datetime.now(datetime.timezone.utc)
-        elif isinstance(t, (int, float)):
-            t = datetime.datetime.fromtimestamp(t, datetime.timezone.utc)
-        self.data["timestamp"] = t.isoformat() if hasattr(t, "isoformat") else str(t)
+        self.data["timestamp"] = _iso(datetime.datetime.now(datetime.timezone.utc) if t is None else t)
         return self
 
     def to_dict(self):
@@ -2223,7 +2219,7 @@ class Bot:
     def create_event(self, server_id, title, starts_at, ends_at=None, channel_id=None, location=None,
                      announce_channel_id=None, repeat="none", tz="UTC", description=""):
         """Make an event (Manage Events): a voice channel_id or a location. Times are datetimes or ISO strings."""
-        iso = lambda d: d.isoformat() if hasattr(d, "isoformat") else d
+        iso = lambda d: None if d is None else _iso(d)
         body = {"title": title, "starts_at": iso(starts_at), "ends_at": iso(ends_at), "channel_id": channel_id,
                 "location": location, "announce_channel_id": announce_channel_id, "repeat": repeat, "tz": tz,
                 "description": description}
@@ -2711,10 +2707,13 @@ class Bot:
 
 
 def _iso(t):
-    """A datetime, unix seconds or a string -> an ISO time for the API."""
+    """A datetime, a date, unix seconds or a string -> an ISO time in UTC for the API. A datetime without a timezone is
+    read as the computer's local time."""
     import datetime
     if isinstance(t, (int, float)):
         t = datetime.datetime.fromtimestamp(t, datetime.timezone.utc)
+    if isinstance(t, datetime.date) and not isinstance(t, datetime.datetime):
+        t = datetime.datetime(t.year, t.month, t.day)
     if isinstance(t, datetime.datetime):
         if t.tzinfo is None:
             t = t.astimezone()

@@ -63,7 +63,7 @@ __all__ = ["Bot", "VoiceCall", "Cog", "command", "listener", "button", "YapperEr
            "UserId", "ServerId", "ChannelId", "ThreadId", "CategoryId", "RoleId", "MessageId", "EmojiId", "WebhookId",
            "is_user", "is_member", "is_server", "is_channel", "is_thread", "is_category", "is_role", "is_message"]
 # Stamped from public/sdk/version.json by scripts/sdk-build.mjs.
-__version__ = "1.9.0"
+__version__ = "1.9.1"
 VERSION = __version__
 
 # Typed ids: every id is a UUID string, so these only help your editor and type checker (mypy, pyright) tell a user id
@@ -1153,11 +1153,17 @@ class _WebSocket:
 
 
 class Bot:
-    def __init__(self, token=None, base=None, prefixes=("/", "!"), log=True, ignore_bots=True, gateway=GATEWAY):
+    def __init__(self, token=None, base=None, prefixes=("/", "!"), log=True, ignore_bots=True, gateway=GATEWAY, handler_wait=None):
         """`token` defaults to the YAPPER_BOT_TOKEN environment variable (bot hosting sets it for you).
         `ignore_bots` (default True): skip messages from other bots and webhooks, so bots can't reply to each other forever.
         `gateway` (default on): events come over a WebSocket (the gateway); the bot long-polls when that is
-        down. Pass None (or False) to always poll."""
+        down. Pass None (or False) to always poll.
+        `handler_wait` (seconds, default None): None handles events one at a time on the thread that called run(), so
+        one slow handler (a slow command, a rate limit being waited out) holds up every event behind it. A number,
+        like 2, runs each event's handlers in a thread of their own and waits for them that long at most: quick ones
+        still go strictly in order, a slow one keeps running while the next events start. Only turn it on when your
+        handlers are fine running in other threads (a sqlite3 connection made at the top of the file is not: open it
+        with check_same_thread=False and use a lock, or open one per call)."""
         token = (token or os.environ.get("YAPPER_BOT_TOKEN") or "").strip()
         if not token.startswith("yb_"):
             raise SystemExit("Pass your bot token (starts with yb_) or set YAPPER_BOT_TOKEN. Get one in Settings -> Developer.")
@@ -1173,6 +1179,10 @@ class Bot:
         # Most seconds one call spends waiting out 429s / "busy" 503s in total before it raises (three 10 s waits with
         # 50% jitter used to hold an edit for up to 45 s). Set bot.max_retry_wait to change it.
         self.max_retry_wait = 30.0
+        self.handler_wait = handler_wait
+        self._queue = None          # events waiting for the dispatcher thread (started by run())
+        self._slow = threading.BoundedSemaphore(16)   # slow handlers still running at once, at most
+        self._slow_warned = False
         self._cf_warned = False
         self.ignore_bots = ignore_bots
         self.gateway = gateway or None
@@ -2624,8 +2634,61 @@ class Bot:
             self.running = False
             self._registered = False
 
+    def _queue_event(self, ev):
+        """The socket (or long poll) only queues events, so it keeps reading and sending heartbeats while handlers
+        run. The dispatcher thread below hands them out in order."""
+        q = self._queue
+        if q is None:   # handler_wait None: right here, like before
+            self._dispatch(ev)
+        else:
+            q.put(ev)
+
+    def _dispatcher(self, q):
+        while True:
+            ev = q.get()
+            if ev is None:
+                return
+            self._dispatch(ev)
+
+    def _dispatch(self, ev):
+        """Run one event's handlers in a thread and wait for them up to handler_wait seconds: quick handlers still go
+        strictly in order, a slow one keeps running and the next event starts. With 16 slow ones running it waits."""
+        done = threading.Event()
+
+        def work(release):
+            try:
+                self.handle(ev)
+            except Exception as e:
+                self._fail(e)
+            finally:
+                done.set()
+                if release:
+                    self._slow.release()
+        wait = self.handler_wait
+        if wait is None or wait == float("inf"):
+            work(False)
+            return
+        self._slow.acquire()
+        threading.Thread(target=work, args=(True,), daemon=True, name=f"yapper-event-{ev.get('id')}").start()
+        if not done.wait(max(0.0, float(wait))) and self.log and not self._slow_warned:
+            self._slow_warned = True
+            print(f"[yapper] a {ev.get('type')} handler took over {wait:g}s: the next events don't wait for it (handler_wait)")
+
     def _run(self):
         self.running = True
+        if self.handler_wait is None or self.handler_wait == float("inf"):
+            return self._run_loop()   # the old way: every handler on this thread, one at a time
+        import queue
+        q = self._queue = queue.Queue()
+        threading.Thread(target=self._dispatcher, args=(q,), daemon=True, name="yapper-events").start()
+        try:
+            self._run_loop()
+        finally:
+            q.put(None)
+            if self._queue is q:
+                self._queue = None
+
+    def _run_loop(self):
         _check_version(self.base, self.log)
         fails = 0
         while self.running:
@@ -2693,7 +2756,7 @@ class Bot:
                 if not ev["id"] > self.last:   # already handled
                     continue
                 self.last = ev["id"]
-                self.handle(ev)
+                self._queue_event(ev)
             self.last = max(self.last, out.get("last") or 0)
 
     start = run
@@ -2762,10 +2825,7 @@ class Bot:
                     # Each event once, in order: anything at or below the cursor was already handled.
                     if isinstance(ev.get("id"), int) and ev["id"] > self.last:
                         self.last = ev["id"]
-                        try:
-                            self.handle(ev)
-                        except Exception as e:
-                            self._fail(e)
+                        self._queue_event(ev)
                     self._sync_if_dirty()
         except _GatewayClosed as c:
             up = ready_at and time.time() - ready_at > 10

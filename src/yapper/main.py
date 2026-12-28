@@ -63,7 +63,7 @@ __all__ = ["Bot", "VoiceCall", "Cog", "command", "listener", "button", "YapperEr
            "UserId", "ServerId", "ChannelId", "ThreadId", "CategoryId", "RoleId", "MessageId", "EmojiId", "WebhookId",
            "is_user", "is_member", "is_server", "is_channel", "is_thread", "is_category", "is_role", "is_message"]
 # Stamped from public/sdk/version.json by scripts/sdk-build.mjs.
-__version__ = "1.9.1"
+__version__ = "1.10.0"
 VERSION = __version__
 
 # Typed ids: every id is a UUID string, so these only help your editor and type checker (mypy, pyright) tell a user id
@@ -1975,6 +1975,19 @@ class Bot:
         Data(owner, administrator, permissions={"kick_members": True, ...}). In testing (flag bot_api_round2)."""
         path = f"/channels/{channel_id}/permissions/{user_id}" if channel_id else f"/servers/{server_id}/members/{user_id}/permissions"
         return Data(self.api("GET", path)["permissions"])
+
+    # API reference: https://www.yapin.gg/developers/api/servers#get-servers-id-members-uid-presence
+    def get_presence(self, server_id: ServerId, user_id: UserId) -> Data:
+        """Someone's status and activity: Data(user_id, status="online"|"idle"|"dnd"|"offline", activity=Data(name,
+        type, details, since) or None, online_since). Invisible people show offline. In testing (flag bot_presence_read)."""
+        return Data(self.api("GET", f"/servers/{server_id}/members/{user_id}/presence")["presence"])
+
+    # API reference: https://www.yapin.gg/developers/api/servers#get-servers-id-presences
+    def presences(self, server_id: ServerId, user_ids: List[UserId]) -> List[Data]:
+        """Status and activity of up to 100 members at once (people who aren't members are left out).
+        In testing (flag bot_presence_read)."""
+        ids = ",".join(list(user_ids)[:100])
+        return [Data(p) for p in self.api("GET", f"/servers/{server_id}/presences?ids={ids}")["presences"]]
 
     # ---- custom emojis (Manage Emoji; 30 changes a minute per bot) ----
 
